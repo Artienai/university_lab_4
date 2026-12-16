@@ -19,7 +19,7 @@ python main.py
 
 ## Структура проекта
 
-Исходный код и тесты подготовлены в архиве `lab4_publications.zip`. Сам архив пока не добавлен в репозиторий; его можно скачать из текущего чата.
+Полный исходный код, тесты, начальные данные и `requirements.txt` находятся в архиве `lab4_publications.tar.gz` в корне репозитория. Распакуйте его командой `tar -xzf lab4_publications.tar.gz`, затем перейдите в папку `lab4_publications`.
 
 Основные слои: `domain` (модели и контракты), `application` (поиск и бизнес-логика), `infrastructure` (Crossref API и JSON-хранилище), `presentation` (консольное меню).
 
