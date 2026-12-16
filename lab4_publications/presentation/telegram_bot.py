@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -22,12 +23,17 @@ class SearchState(StatesGroup):
 
 def menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Поиск по названию", callback_data="search:title"),
-         InlineKeyboardButton(text="Поиск по автору", callback_data="search:author")],
-        [InlineKeyboardButton(text="Поиск по DOI", callback_data="search:doi"),
+        [InlineKeyboardButton(text="По названию", callback_data="search:title"),
+         InlineKeyboardButton(text="По автору", callback_data="search:author")],
+        [InlineKeyboardButton(text="По DOI", callback_data="search:doi"),
          InlineKeyboardButton(text="Избранное", callback_data="saved:show")],
         [InlineKeyboardButton(text="Настройки", callback_data="settings:show")],
     ])
+
+
+def _escape(value: str) -> str:
+    return (value.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
 
 
 def publication_text(pub: Publication) -> str:
@@ -41,7 +47,7 @@ def publication_text(pub: Publication) -> str:
         f"DOI: <code>{_escape(pub.doi)}</code>",
     ]
     if pub.citation_count is not None:
-        parts.append(f"Цитирования Crossref: {pub.citation_count}")
+        parts.append(f"Цитирования по данным Crossref: {pub.citation_count}")
     if pub.url:
         parts.append(f'<a href="{_escape(pub.url)}">Открыть публикацию</a>')
     if pub.abstract:
@@ -49,46 +55,61 @@ def publication_text(pub: Publication) -> str:
     return "\n".join(parts)
 
 
-def _escape(value: str) -> str:
-    return (value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;"))
-
-
-def result_keyboard(index: int, total: int, doi: str) -> InlineKeyboardMarkup:
+def result_keyboard(index: int, total: int) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text="☆ Сохранить", callback_data=f"save:{index}")]]
-    nav = []
+    navigation = []
     if index > 0:
-        nav.append(InlineKeyboardButton(text="←", callback_data=f"result:{index - 1}"))
-    nav.append(InlineKeyboardButton(text=f"{index + 1}/{total}", callback_data="noop"))
+        navigation.append(InlineKeyboardButton(text="←", callback_data=f"result:{index - 1}"))
+    navigation.append(InlineKeyboardButton(text=f"{index + 1}/{total}", callback_data="noop"))
     if index + 1 < total:
-        nav.append(InlineKeyboardButton(text="→", callback_data=f"result:{index + 1}"))
-    rows.append(nav)
+        navigation.append(InlineKeyboardButton(text="→", callback_data=f"result:{index + 1}"))
+    rows.append(navigation)
     rows.append([InlineKeyboardButton(text="В меню", callback_data="menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _user_dir(user_id: int) -> Path:
+    return Path(__file__).resolve().parents[1] / "data" / "users" / str(user_id)
+
+
+def _read_settings(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rows = int(data.get("rows", 5))
+        return {"rows": rows if rows in (5, 10) else 5}
+    except (OSError, ValueError, TypeError):
+        return {"rows": 5}
+
+
 def create_router(service_factory: Callable) -> Router:
     router = Router()
-    # Search results are scoped by Telegram user ID, not shared between users.
     results: dict[int, list[Publication]] = {}
 
     def service_for(user_id: int):
         return service_factory(user_id)
 
+    async def send_result(message: Message, found: list[Publication], index: int) -> None:
+        publication = found[index]
+        await message.answer(
+            f"Найдено публикаций: {len(found)}\n\n{publication_text(publication)}",
+            reply_markup=result_keyboard(index, len(found)),
+            disable_web_page_preview=True,
+        )
+
     @router.message(CommandStart())
     async def start(message: Message, state: FSMContext):
         await state.clear()
         await message.answer(
-            "Привет! Я справочник научных публикаций. Ищу записи в Crossref, "
-            "показываю библиографические данные и сохраняю избранное.",
+            "Справочник научных публикаций. Я получаю библиографические данные "
+            "из Crossref. Выберите способ поиска:",
             reply_markup=menu_keyboard(),
         )
 
     @router.message(Command("help"))
     async def help_command(message: Message):
         await message.answer(
-            "Выберите поиск по названию, автору или DOI. Результаты можно сохранять "
-            "в личное избранное. Команда /start открывает главное меню.",
+            "Ищите публикации по названию, автору или DOI. Результаты можно "
+            "сохранять в личное избранное. Команда /start открывает меню.",
             reply_markup=menu_keyboard(),
         )
 
@@ -115,53 +136,50 @@ def create_router(service_factory: Callable) -> Router:
     async def perform_search(message: Message, state: FSMContext):
         query = (message.text or "").strip()
         if not query:
-            await message.answer("Нужен текстовый запрос. Попробуйте ещё раз.")
+            await message.answer("Отправьте текстовый запрос.")
             return
+
         data = await state.get_data()
         kind = data.get("search_kind")
-        service = service_for(message.from_user.id)
+        user_id = message.from_user.id
+        service = service_for(user_id)
+        rows = _read_settings(_user_dir(user_id) / "settings.json")["rows"]
+
         try:
             if kind == "title":
-                found = await asyncio.to_thread(service.search_by_title, query, 8)
+                found = await asyncio.to_thread(service.search_by_title, query, rows)
             elif kind == "author":
-                found = await asyncio.to_thread(service.search_by_author, query, 8)
+                found = await asyncio.to_thread(service.search_by_author, query, rows)
+            elif kind == "doi":
+                found = [await asyncio.to_thread(service.get_by_doi, query)]
             else:
-                publication = await asyncio.to_thread(service.get_by_doi, query)
-                found = [publication]
-            results[message.from_user.id] = found
+                raise PublicationError("Неизвестный тип поиска.")
+
+            results[user_id] = found
             await state.clear()
             if not found:
-                await message.answer("Ничего не найдено. Попробуйте изменить запрос.", reply_markup=menu_keyboard())
+                await message.answer("Публикации не найдены.", reply_markup=menu_keyboard())
                 return
             await send_result(message, found, 0)
         except PublicationError as exc:
             await state.clear()
-            await message.answer(f"Не удалось выполнить поиск: {_escape(str(exc))}", reply_markup=menu_keyboard())
+            await message.answer(f"Ошибка поиска: {_escape(str(exc))}", reply_markup=menu_keyboard())
         except Exception:
             logger.exception("Unexpected search error")
             await state.clear()
-            await message.answer("Произошла непредвиденная ошибка. Попробуйте позже.", reply_markup=menu_keyboard())
-
-    async def send_result(message: Message, found: list[Publication], index: int):
-        publication = found[index]
-        await message.answer(
-            f"Найдено публикаций: {len(found)}\n\n{publication_text(publication)}",
-            reply_markup=result_keyboard(index, len(found), publication.doi),
-            disable_web_page_preview=True,
-        )
+            await message.answer("Не удалось выполнить запрос. Попробуйте позже.", reply_markup=menu_keyboard())
 
     @router.callback_query(F.data.startswith("result:"))
     async def navigate_results(callback: CallbackQuery):
-        user_id = callback.from_user.id
-        found = results.get(user_id, [])
+        found = results.get(callback.from_user.id, [])
         index = int(callback.data.split(":", 1)[1])
         if not 0 <= index < len(found):
-            await callback.answer("Результаты поиска устарели. Выполните поиск заново.", show_alert=True)
+            await callback.answer("Результаты устарели. Выполните поиск заново.", show_alert=True)
             return
-        pub = found[index]
+        publication = found[index]
         await callback.message.edit_text(
-            f"Найдено публикаций: {len(found)}\n\n{publication_text(pub)}",
-            reply_markup=result_keyboard(index, len(found), pub.doi),
+            f"Найдено публикаций: {len(found)}\n\n{publication_text(publication)}",
+            reply_markup=result_keyboard(index, len(found)),
             disable_web_page_preview=True,
         )
         await callback.answer()
@@ -175,7 +193,7 @@ def create_router(service_factory: Callable) -> Router:
             return
         try:
             await asyncio.to_thread(service_for(callback.from_user.id).save, found[index])
-            await callback.answer("Публикация сохранена в избранное.")
+            await callback.answer("Сохранено в избранное.")
         except PublicationError as exc:
             await callback.answer(str(exc)[:180], show_alert=True)
         except Exception:
@@ -185,15 +203,20 @@ def create_router(service_factory: Callable) -> Router:
     @router.callback_query(F.data == "saved:show")
     async def show_saved(callback: CallbackQuery):
         try:
-            saved = await asyncio.to_thread(service_for(callback.from_user.id).list_saved)
+            service = service_for(callback.from_user.id)
+            saved = await asyncio.to_thread(service.list_saved)
             if not saved:
                 await callback.message.answer("Избранное пока пусто.", reply_markup=menu_keyboard())
             else:
-                for pub in saved[:10]:
-                    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="Удалить", callback_data=f"delete:{_callback_doi(pub.doi)}")]
-                    ])
-                    await callback.message.answer(publication_text(pub), reply_markup=keyboard, disable_web_page_preview=True)
+                for publication in saved[:10]:
+                    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="Удалить", callback_data=f"delete:{_doi_callback_id(publication.doi)}")
+                    ]])
+                    await callback.message.answer(
+                        publication_text(publication),
+                        reply_markup=keyboard,
+                        disable_web_page_preview=True,
+                    )
                 if len(saved) > 10:
                     await callback.message.answer(f"Показаны первые 10 из {len(saved)} записей.")
         except PublicationError as exc:
@@ -205,12 +228,12 @@ def create_router(service_factory: Callable) -> Router:
 
     @router.callback_query(F.data.startswith("delete:"))
     async def delete_saved(callback: CallbackQuery):
-        doi = callback.data.split(":", 1)[1]
-        # Callback payload is deliberately short; resolve the DOI from this user's catalogue.
+        key = callback.data.split(":", 1)[1]
         try:
-            saved = await asyncio.to_thread(service_for(callback.from_user.id).list_saved)
-            publication = next((p for p in saved if _callback_doi(p.doi) == doi), None)
-            if publication and await asyncio.to_thread(service_for(callback.from_user.id).remove_saved, publication.doi):
+            service = service_for(callback.from_user.id)
+            saved = await asyncio.to_thread(service.list_saved)
+            publication = next((p for p in saved if _doi_callback_id(p.doi) == key), None)
+            if publication and await asyncio.to_thread(service.remove_saved, publication.doi):
                 await callback.message.edit_text("Запись удалена из избранного.")
                 await callback.answer("Удалено.")
             else:
@@ -220,25 +243,35 @@ def create_router(service_factory: Callable) -> Router:
             await callback.answer("Не удалось удалить запись.", show_alert=True)
 
     @router.callback_query(F.data == "settings:show")
-    async def settings(callback: CallbackQuery):
-        settings_path = _user_dir(callback.from_user.id) / "settings.json"
-        prefs = _read_settings(settings_path)
+    async def show_settings(callback: CallbackQuery):
+        path = _user_dir(callback.from_user.id) / "settings.json"
+        prefs = _read_settings(path)
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"Количество результатов: {prefs['rows']}", callback_data="settings:rows")],
+            [InlineKeyboardButton(
+                text=f"Число результатов: {prefs['rows']} (изменить)",
+                callback_data="settings:toggle_rows",
+            )],
             [InlineKeyboardButton(text="В меню", callback_data="menu")],
         ])
         await callback.message.answer("Пользовательские настройки:", reply_markup=keyboard)
         await callback.answer()
 
-    @router.callback_query(F.data == "settings:rows")
-    async def change_rows(callback: CallbackQuery):
+    @router.callback_query(F.data == "settings:toggle_rows")
+    async def toggle_rows(callback: CallbackQuery):
         path = _user_dir(callback.from_user.id) / "settings.json"
         prefs = _read_settings(path)
         prefs["rows"] = 10 if prefs["rows"] == 5 else 5
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(prefs, ensure_ascii=False, indent=2), encoding="utf-8")
-        await callback.message.answer(f"Теперь в поиске будет отображаться до {prefs['rows']} результатов.", reply_markup=menu_keyboard())
-        await callback.answer("Настройка сохранена.")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(prefs, ensure_ascii=False, indent=2), encoding="utf-8")
+            await callback.message.edit_text(
+                f"Настройки сохранены. Количество результатов: {prefs['rows']}.",
+                reply_markup=menu_keyboard(),
+            )
+            await callback.answer("Настройка сохранена.")
+        except OSError:
+            logger.exception("Could not save user settings")
+            await callback.answer("Не удалось сохранить настройку.", show_alert=True)
 
     @router.callback_query(F.data == "noop")
     async def noop(callback: CallbackQuery):
@@ -247,20 +280,5 @@ def create_router(service_factory: Callable) -> Router:
     return router
 
 
-def _callback_doi(doi: str) -> str:
-    # Crossref DOIs are usually longer than Telegram's callback data budget.
-    import hashlib
+def _doi_callback_id(doi: str) -> str:
     return hashlib.sha1(doi.encode("utf-8")).hexdigest()[:16]
-
-
-def _user_dir(user_id: int) -> Path:
-    return Path(__file__).resolve().parents[1] / "data" / "users" / str(user_id)
-
-
-def _read_settings(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        rows = int(data.get("rows", 5))
-        return {"rows": rows if rows in (5, 10) else 5}
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return {"rows": 5}
