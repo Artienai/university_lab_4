@@ -4,3 +4,5 @@ __pycache__/
 venv/
 .idea/
 .pytest_cache/
+.env
+data/users/
