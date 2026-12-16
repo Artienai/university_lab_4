@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable
 
 from aiogram import F, Router
+from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -77,7 +78,7 @@ def _read_settings(path: Path) -> dict:
         data = json.loads(path.read_text(encoding="utf-8"))
         rows = int(data.get("rows", 5))
         return {"rows": rows if rows in (5, 10) else 5}
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AttributeError):
         return {"rows": 5}
 
 
@@ -94,6 +95,7 @@ def create_router(service_factory: Callable) -> Router:
             f"Найдено публикаций: {len(found)}\n\n{publication_text(publication)}",
             reply_markup=result_keyboard(index, len(found)),
             disable_web_page_preview=True,
+            parse_mode=ParseMode.HTML,
         )
 
     @router.message(CommandStart())
@@ -181,6 +183,7 @@ def create_router(service_factory: Callable) -> Router:
             f"Найдено публикаций: {len(found)}\n\n{publication_text(publication)}",
             reply_markup=result_keyboard(index, len(found)),
             disable_web_page_preview=True,
+            parse_mode=ParseMode.HTML,
         )
         await callback.answer()
 
@@ -216,6 +219,7 @@ def create_router(service_factory: Callable) -> Router:
                         publication_text(publication),
                         reply_markup=keyboard,
                         disable_web_page_preview=True,
+                        parse_mode=ParseMode.HTML,
                     )
                 if len(saved) > 10:
                     await callback.message.answer(f"Показаны первые 10 из {len(saved)} записей.")
