@@ -1,8 +1,10 @@
-__pycache__/
-*.py[cod]
+.env
 .venv/
 venv/
+__pycache__/
+*.py[cod]
+data/*.sqlite3
+data/*.db
 .idea/
-.pytest_cache/
-.env
-data/users/
+.vscode/
+.DS_Store
