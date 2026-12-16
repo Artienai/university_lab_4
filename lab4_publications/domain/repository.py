@@ -1,0 +1,13 @@
+from typing import Protocol
+
+from domain.models import Publication
+
+
+class PublicationRepository(Protocol):
+    def find_by_doi(self, doi: str) -> Publication | None: ...
+
+    def add(self, publication: Publication) -> None: ...
+
+    def remove(self, doi: str) -> bool: ...
+
+    def list_all(self) -> list[Publication]: ...
